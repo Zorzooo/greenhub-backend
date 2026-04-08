@@ -1,0 +1,1024 @@
+from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+import psycopg2
+import anthropic
+import os
+import shutil
+import uuid
+from datetime import datetime
+import config
+
+app = FastAPI(title="Greenhub API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Folder pentru imagini
+os.makedirs("images", exist_ok=True)
+app.mount("/images", StaticFiles(directory="images"), name="images")
+
+def get_db():
+    return psycopg2.connect(
+        host=config.DB_HOST,
+        port=config.DB_PORT,
+        dbname=config.DB_NAME,
+        user=config.DB_USER,
+        password=config.DB_PASSWORD
+    )
+
+# =============================================
+# GENERAL
+# =============================================
+
+@app.get("/")
+def root():
+    return {"status": "Greenhub API rulează", "version": "2.0"}
+
+@app.get("/api/senzori")
+def get_senzori():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT id, nume, tip, unitate, activ FROM sensors ORDER BY id")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "nume": r[1], "tip": r[2], "unitate": r[3], "activ": r[4]} for r in rows]
+
+@app.get("/api/date/live")
+def get_date_live():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT DISTINCT ON (s.id)
+            s.id, s.nume, s.tip, s.unitate, sr.valoare, sr.time
+        FROM sensors s
+        JOIN sensor_readings sr ON sr.sensor_id = s.id
+        ORDER BY s.id, sr.time DESC
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"sensor_id": r[0], "nume": r[1], "tip": r[2], "unitate": r[3], "valoare": r[4], "time": r[5]} for r in rows]
+
+@app.get("/api/date/istoric/{sensor_id}")
+def get_istoric(sensor_id: int, ore: int = 24):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT sr.time, sr.valoare FROM sensor_readings sr
+        WHERE sr.sensor_id = %s AND sr.time > NOW() - INTERVAL '%s hours'
+        ORDER BY sr.time ASC
+    """, (sensor_id, ore))
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"time": r[0], "valoare": r[1]} for r in rows]
+
+@app.get("/api/setari")
+def get_setari():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT cheie, valoare, descriere FROM setari ORDER BY cheie")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return {r[0]: {"valoare": r[1], "descriere": r[2]} for r in rows}
+
+@app.put("/api/setari/{cheie}")
+def update_setare(cheie: str, body: dict):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("UPDATE setari SET valoare = %s, updated_at = NOW() WHERE cheie = %s", (body["valoare"], cheie))
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.get("/api/iluminat")
+def get_iluminat():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT id, nume, module_start, module_end, ora_start, ora_stop, manual_override, stare_manuala FROM lighting_groups ORDER BY id")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "nume": r[1], "module_start": r[2], "module_end": r[3], "ora_start": str(r[4]), "ora_stop": str(r[5]), "manual_override": r[6], "stare_manuala": r[7]} for r in rows]
+
+@app.put("/api/iluminat/{grup_id}")
+def update_iluminat(grup_id: int, body: dict):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        UPDATE lighting_groups SET ora_start = %s, ora_stop = %s, manual_override = %s, stare_manuala = %s
+        WHERE id = %s
+    """, (body.get("ora_start"), body.get("ora_stop"), body.get("manual_override"), body.get("stare_manuala"), grup_id))
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.get("/api/alerte")
+def get_alerte():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT id, time, severitate, categorie, mesaj, rezolvat FROM alerts ORDER BY time DESC LIMIT 50")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "time": r[1], "severitate": r[2], "categorie": r[3], "mesaj": r[4], "rezolvat": r[5]} for r in rows]
+
+@app.put("/api/alerte/{alert_id}/rezolva")
+def rezolva_alerta(alert_id: int):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("UPDATE alerts SET rezolvat = true, rezolvat_la = NOW() WHERE id = %s", (alert_id,))
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.get("/api/pompe")
+def get_pompe():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT id, nume, tip, stare_curenta, mod FROM pumps ORDER BY id")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "nume": r[1], "tip": r[2], "stare_curenta": r[3], "mod": r[4]} for r in rows]
+
+@app.get("/api/electrovalve")
+def get_electrovalve():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT e.id, e.numar, e.stare_curenta, m.nume as modul
+        FROM electrovalves e JOIN modules m ON m.id = e.module_id ORDER BY e.numar
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "numar": r[1], "stare_curenta": r[2], "modul": r[3]} for r in rows]
+
+@app.post("/api/ev/on")
+def ev_on(body: dict):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("UPDATE electrovalves SET stare_curenta = true WHERE id = %s", (body["ev_id"],))
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.post("/api/ev/close_all")
+def ev_close_all():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("UPDATE electrovalves SET stare_curenta = false")
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+# =============================================
+# CHAT SI JURNAL
+# =============================================
+
+@app.get("/api/chat/istoric")
+def get_chat_istoric():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT id, time, rol, mesaj, operator FROM chat_history ORDER BY time DESC LIMIT 100")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "time": r[1], "rol": r[2], "mesaj": r[3], "operator": r[4]} for r in rows]
+
+@app.post("/api/chat")
+def chat(body: dict):
+    try:
+        client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
+        mesaj = body.get("mesaj", "")
+        context = body.get("context", "")
+        db = get_db()
+        cur = db.cursor()
+
+        # Istoric conversatii
+        cur.execute("SELECT rol, mesaj FROM chat_history ORDER BY time DESC LIMIT 10")
+        istoric = cur.fetchall()
+        istoric_text = "\n".join([f"{r[0]}: {r[1]}" for r in reversed(istoric)])
+
+        # RAG - cazuri rezolvate similare
+        cur.execute("""
+            SELECT problema, cauza_identificata, solutia_aplicata, rezultat
+            FROM resolved_cases
+            ORDER BY time DESC LIMIT 5
+        """)
+        cazuri = cur.fetchall()
+        cazuri_text = ""
+        if cazuri:
+            cazuri_text = "\nCazuri rezolvate recent in aceasta fabrica:\n"
+            for c in cazuri:
+                cazuri_text += f"- Problema: {c[0]} | Cauza: {c[1]} | Solutie: {c[2]}\n"
+
+        # RAG - proceduri relevante
+        cur.execute("SELECT nume, pasi FROM procedures LIMIT 5")
+        proc = cur.fetchall()
+        proc_text = ""
+        if proc:
+            proc_text = "\nProceduri standard disponibile:\n"
+            for p in proc:
+                proc_text += f"- {p[0]}\n"
+
+        # RAG - jurnal operator recent
+        cur.execute("""
+            SELECT titlu, descriere, actiune_luata, rezultat
+            FROM operator_logs ORDER BY time DESC LIMIT 3
+        """)
+        logs = cur.fetchall()
+        logs_text = ""
+        if logs:
+            logs_text = "\nObservatii recente operator:\n"
+            for l in logs:
+                logs_text += f"- {l[0]}: {l[1]} | Actiune: {l[2]}\n"
+
+        cur.execute("INSERT INTO chat_history (rol, mesaj) VALUES (%s, %s)", ("user", mesaj))
+        db.commit()
+
+        message = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=1000,
+            system=f"""Esti un expert in vertical farming si hidroponica cu 20 ani experienta.
+Fabrica: Greenhub Ploiesti
+Sistem: Ebb & Flow hidroponica, 14 module x 7 etaje, 98 tavi
+Date actuale din fabrica: {context}
+{cazuri_text}
+{proc_text}
+{logs_text}
+Istoricul conversatiilor recente:
+{istoric_text}
+Raspunde in romana, concis si practic. Daca e o problema, spune exact ce trebuie facut.""",
+            messages=[{"role": "user", "content": mesaj}]
+        )
+
+        raspuns = message.content[0].text
+        cur.execute("INSERT INTO chat_history (rol, mesaj) VALUES (%s, %s)", ("ai", raspuns))
+        db.commit()
+        cur.close()
+        db.close()
+        return {"raspuns": raspuns}
+
+    except Exception as e:
+        return {"raspuns": f"Eroare AI: {str(e)}"}
+
+# =============================================
+# JURNAL OPERATOR
+# =============================================
+
+@app.get("/api/jurnal")
+def get_jurnal():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT id, time, tip, titlu, descriere, actiune_luata,
+               rezultat, operator, ai_feedback, rezolvat, alert_id
+        FROM operator_logs ORDER BY time DESC LIMIT 100
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "time": r[1], "tip": r[2], "titlu": r[3],
+             "descriere": r[4], "actiune_luata": r[5], "rezultat": r[6],
+             "operator": r[7], "ai_feedback": r[8], "rezolvat": r[9],
+             "alert_id": r[10]} for r in rows]
+
+@app.post("/api/jurnal")
+def add_jurnal(body: dict):
+    try:
+        client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
+        db = get_db()
+        cur = db.cursor()
+
+        # Snapshot senzori curent
+        cur.execute("""
+            SELECT DISTINCT ON (s.id) s.nume, sr.valoare, s.unitate
+            FROM sensors s JOIN sensor_readings sr ON sr.sensor_id = s.id
+            ORDER BY s.id, sr.time DESC
+        """)
+        senzori = cur.fetchall()
+        snapshot = {r[0]: {"valoare": r[1], "unitate": r[2]} for r in senzori}
+
+        # Generam feedback AI
+        ai_feedback = None
+        try:
+            context_senzori = ", ".join([f"{k}: {v['valoare']} {v['unitate']}" for k, v in snapshot.items()])
+            msg = client.messages.create(
+                model="claude-sonnet-4-20250514",
+                max_tokens=500,
+                system="""Esti un expert in vertical farming. Analizeaza observatia operatorului
+si da un feedback scurt si practic in romana. Confirma daca actiunea e corecta sau sugereaza imbunatatiri.""",
+                messages=[{"role": "user", "content":
+                    f"Observatie: {body.get('titlu')}\n"
+                    f"Descriere: {body.get('descriere')}\n"
+                    f"Actiune luata: {body.get('actiune_luata')}\n"
+                    f"Rezultat: {body.get('rezultat')}\n"
+                    f"Date senzori acum: {context_senzori}"
+                }]
+            )
+            ai_feedback = msg.content[0].text
+        except:
+            ai_feedback = "AI feedback indisponibil momentan."
+
+        cur.execute("""
+            INSERT INTO operator_logs
+            (installation_id, tip, titlu, descriere, actiune_luata, rezultat,
+             operator, sensor_snapshot, ai_feedback, alert_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+        """, (
+            1,
+            body.get("tip", "observatie"),
+            body.get("titlu"),
+            body.get("descriere"),
+            body.get("actiune_luata"),
+            body.get("rezultat"),
+            body.get("operator", "operator"),
+            psycopg2.extras.Json(snapshot) if snapshot else None,
+            ai_feedback,
+            body.get("alert_id")
+        ))
+        new_id = cur.fetchone()[0]
+        db.commit()
+        cur.close()
+        db.close()
+        return {"status": "ok", "id": new_id, "ai_feedback": ai_feedback}
+    except Exception as e:
+        return {"status": "error", "mesaj": str(e)}
+
+@app.put("/api/jurnal/{log_id}/rezolva")
+def rezolva_jurnal(log_id: int):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("UPDATE operator_logs SET rezolvat = true WHERE id = %s", (log_id,))
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.post("/api/jurnal/din-chat")
+def jurnal_din_chat(body: dict):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        INSERT INTO operator_logs
+        (installation_id, tip, titlu, descriere, actiune_luata, ai_feedback, operator)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
+    """, (
+        1, "din_chat",
+        body.get("titlu", "Salvat din chat"),
+        body.get("intrebare"),
+        None,
+        body.get("raspuns_ai"),
+        body.get("operator", "operator")
+    ))
+    new_id = cur.fetchone()[0]
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok", "id": new_id}
+
+# =============================================
+# SPECII SI FAZE CRESTERE
+# =============================================
+
+@app.get("/api/specii")
+def get_specii():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT s.id, s.nume, s.categorie, s.descriere, s.activ,
+               COUNT(gp.id) as nr_faze
+        FROM species s
+        LEFT JOIN growth_phases gp ON gp.species_id = s.id
+        GROUP BY s.id ORDER BY s.nume
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "nume": r[1], "categorie": r[2],
+             "descriere": r[3], "activ": r[4], "nr_faze": r[5]} for r in rows]
+
+@app.post("/api/specii")
+def add_specie(body: dict):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        INSERT INTO species (installation_id, nume, categorie, descriere, note, created_by)
+        VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
+    """, (1, body["nume"], body.get("categorie"), body.get("descriere"),
+          body.get("note"), body.get("operator", "operator")))
+    species_id = cur.fetchone()[0]
+
+    # Inseram fazele
+    for i, faza in enumerate(body.get("faze", []), 1):
+        cur.execute("""
+            INSERT INTO growth_phases
+            (species_id, ordine, nume, durata_zile, descriere, plante_per_tava, notificare_cu_zile_inainte)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """, (species_id, i, faza["nume"], faza["durata_zile"],
+              faza.get("descriere"), faza.get("plante_per_tava"),
+              faza.get("notificare_cu_zile_inainte", 1)))
+
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok", "id": species_id}
+
+@app.get("/api/specii/{species_id}/faze")
+def get_faze(species_id: int):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT id, ordine, nume, durata_zile, descriere, plante_per_tava, notificare_cu_zile_inainte
+        FROM growth_phases WHERE species_id = %s ORDER BY ordine
+    """, (species_id,))
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "ordine": r[1], "nume": r[2], "durata_zile": r[3],
+             "descriere": r[4], "plante_per_tava": r[5],
+             "notificare_cu_zile_inainte": r[6]} for r in rows]
+
+# =============================================
+# LOTURI DE PRODUCTIE
+# =============================================
+
+@app.get("/api/loturi")
+def get_loturi():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT pl.id, pl.lot_code, s.nume as specie, gp.nume as faza_curenta,
+               pl.status, pl.data_creare, pl.data_faza_start,
+               pl.data_faza_end_estimat, pl.total_tavi, pl.plante_per_tava,
+               pl.tavi_nemapate, pl.note,
+               EXTRACT(DAY FROM NOW() - pl.data_faza_start)::INTEGER as zile_in_faza,
+               gp.durata_zile,
+               pl.parent_lot_id
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        LEFT JOIN growth_phases gp ON gp.id = pl.faza_curenta_id
+        WHERE pl.status != 'recoltat'
+        ORDER BY pl.data_creare DESC
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "lot_code": r[1], "specie": r[2], "faza_curenta": r[3],
+             "status": r[4], "data_creare": r[5], "data_faza_start": r[6],
+             "data_faza_end_estimat": r[7], "total_tavi": r[8],
+             "plante_per_tava": r[9], "tavi_nemapate": r[10], "note": r[11],
+             "zile_in_faza": r[12], "durata_zile": r[13],
+             "parent_lot_id": r[14]} for r in rows]
+
+@app.post("/api/loturi")
+def create_lot(body: dict):
+    db = get_db()
+    cur = db.cursor()
+
+    # Generare lot code
+    cur.execute("SELECT generate_lot_code()")
+    lot_code = cur.fetchone()[0]
+
+    # Prima faza a speciei
+    cur.execute("""
+        SELECT id, durata_zile FROM growth_phases
+        WHERE species_id = %s ORDER BY ordine LIMIT 1
+    """, (body["species_id"],))
+    prima_faza = cur.fetchone()
+
+    from datetime import timedelta
+    data_end = datetime.now() + timedelta(days=prima_faza[1]) if prima_faza and prima_faza[1] > 0 else None
+
+    cur.execute("""
+        INSERT INTO production_lots
+        (lot_code, installation_id, species_id, faza_curenta_id, total_tavi,
+         plante_per_tava, tavi_nemapate, note, created_by, data_faza_end_estimat)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
+    """, (lot_code, 1, body["species_id"], prima_faza[0] if prima_faza else None,
+          body["total_tavi"], body["plante_per_tava"], body["total_tavi"],
+          body.get("note"), body.get("operator", "operator"), data_end))
+    lot_id = cur.fetchone()[0]
+
+    # Log eveniment
+    cur.execute("""
+        INSERT INTO lot_history (lot_id, tip_eveniment, descriere, faza_noua, operator)
+        VALUES (%s, %s, %s, %s, %s)
+    """, (lot_id, "creare", f"Lot creat cu {body['total_tavi']} tavi x {body['plante_per_tava']} plante",
+          prima_faza[0] if prima_faza else None, body.get("operator", "operator")))
+
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok", "id": lot_id, "lot_code": lot_code}
+
+@app.put("/api/loturi/{lot_id}/schimba-faza")
+def schimba_faza(lot_id: int, body: dict):
+    db = get_db()
+    cur = db.cursor()
+
+    # Faza curenta
+    cur.execute("SELECT faza_curenta_id, species_id FROM production_lots WHERE id = %s", (lot_id,))
+    lot = cur.fetchone()
+
+    # Urmatoarea faza
+    cur.execute("""
+        SELECT id, nume, durata_zile FROM growth_phases
+        WHERE species_id = %s AND ordine > (
+            SELECT ordine FROM growth_phases WHERE id = %s
+        ) ORDER BY ordine LIMIT 1
+    """, (lot[1], lot[0]))
+    urm_faza = cur.fetchone()
+
+    if not urm_faza:
+        return {"status": "error", "mesaj": "Nu mai exista faze urmatoare"}
+
+    from datetime import timedelta
+    data_end = datetime.now() + timedelta(days=urm_faza[2]) if urm_faza[2] > 0 else None
+
+    cur.execute("""
+        UPDATE production_lots
+        SET faza_curenta_id = %s, data_faza_start = NOW(),
+            data_faza_end_estimat = %s, updated_at = NOW()
+        WHERE id = %s
+    """, (urm_faza[0], data_end, lot_id))
+
+    # Log
+    cur.execute("""
+        INSERT INTO lot_history (lot_id, tip_eveniment, descriere, faza_noua, operator, note)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """, (lot_id, "schimbare_faza", f"Trecut la faza: {urm_faza[1]}",
+          urm_faza[1], body.get("operator", "operator"), body.get("note")))
+
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok", "faza_noua": urm_faza[1]}
+
+# =============================================
+# MAPARE POZITII HALA
+# =============================================
+
+@app.get("/api/hala/status")
+def get_hala_status():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT * FROM hala_status")
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"modul": r[0], "nivel": r[1], "pozitie_cod": r[2],
+             "shelf_id": r[3], "capacitate_tavi": r[4],
+             "tavi_ocupate": r[5], "tavi_libere": r[6],
+             "nr_loturi_active": r[7]} for r in rows]
+
+@app.get("/api/hala/pozitie/{shelf_id}")
+def get_pozitie_detalii(shelf_id: int):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT lp.id, lp.lot_id, pl.lot_code, s.nume as specie,
+               gp.nume as faza, lp.tavi_count, lp.plante_per_tava,
+               lp.data_intrare,
+               EXTRACT(DAY FROM NOW() - pl.data_faza_start)::INTEGER as zile_in_faza,
+               gp.durata_zile,
+               pl.data_faza_end_estimat
+        FROM lot_positions lp
+        JOIN production_lots pl ON pl.id = lp.lot_id
+        JOIN species s ON s.id = pl.species_id
+        LEFT JOIN growth_phases gp ON gp.id = pl.faza_curenta_id
+        WHERE lp.shelf_id = %s AND lp.activ = true
+    """, (shelf_id,))
+    rows = cur.fetchall()
+
+    cur.execute("SELECT capacitate_tavi FROM shelf_config WHERE shelf_id = %s", (shelf_id,))
+    config_row = cur.fetchone()
+    capacitate = config_row[0] if config_row else 10
+
+    cur.close()
+    db.close()
+    return {
+        "shelf_id": shelf_id,
+        "capacitate_tavi": capacitate,
+        "loturi": [{"position_id": r[0], "lot_id": r[1], "lot_code": r[2],
+                    "specie": r[3], "faza": r[4], "tavi_count": r[5],
+                    "plante_per_tava": r[6], "data_intrare": r[7],
+                    "zile_in_faza": r[8], "durata_zile": r[9],
+                    "data_end_estimat": r[10]} for r in rows]
+    }
+
+@app.post("/api/hala/adauga-lot")
+def adauga_lot_pozitie(body: dict):
+    db = get_db()
+    cur = db.cursor()
+
+    # Verificam tavi disponibile
+    cur.execute("""
+        SELECT capacitate_tavi - COALESCE(
+            (SELECT SUM(tavi_count) FROM lot_positions
+             WHERE shelf_id = %s AND activ = true), 0
+        ) as tavi_libere
+        FROM shelf_config WHERE shelf_id = %s
+    """, (body["shelf_id"], body["shelf_id"]))
+    tavi_libere = cur.fetchone()[0]
+
+    if body["tavi_count"] > tavi_libere:
+        return {"status": "error", "mesaj": f"Doar {tavi_libere} tavi disponibile pe aceasta pozitie"}
+
+    cur.execute("""
+        INSERT INTO lot_positions (lot_id, shelf_id, tavi_count, plante_per_tava, created_by)
+        VALUES (%s, %s, %s, %s, %s) RETURNING id
+    """, (body["lot_id"], body["shelf_id"], body["tavi_count"],
+          body["plante_per_tava"], body.get("operator", "operator")))
+    pos_id = cur.fetchone()[0]
+
+    # Update tavi nemapate
+    cur.execute("""
+        UPDATE production_lots
+        SET tavi_nemapate = GREATEST(0, tavi_nemapate - %s), updated_at = NOW()
+        WHERE id = %s
+    """, (body["tavi_count"], body["lot_id"]))
+
+    # Log
+    cur.execute("""
+        INSERT INTO lot_history (lot_id, tip_eveniment, descriere, pozitie_destinatie, tavi_afectate, operator)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """, (body["lot_id"], "mapare", f"Mapat {body['tavi_count']} tavi pe pozitie",
+          str(body["shelf_id"]), body["tavi_count"], body.get("operator", "operator")))
+
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok", "id": pos_id}
+
+@app.post("/api/hala/transfer")
+def transfer_lot(body: dict):
+    db = get_db()
+    cur = db.cursor()
+
+    # Verificam spatiu disponibil la destinatie
+    cur.execute("""
+        SELECT capacitate_tavi - COALESCE(
+            (SELECT SUM(tavi_count) FROM lot_positions
+             WHERE shelf_id = %s AND activ = true), 0
+        ) as tavi_libere
+        FROM shelf_config WHERE shelf_id = %s
+    """, (body["shelf_id_dest"], body["shelf_id_dest"]))
+    tavi_libere = cur.fetchone()[0]
+
+    if body["tavi_count"] > tavi_libere:
+        return {"status": "error", "mesaj": f"Doar {tavi_libere} tavi disponibile la destinatie"}
+
+    # Dezactivam pozitia sursa (partial sau total)
+    cur.execute("""
+        UPDATE lot_positions SET tavi_count = tavi_count - %s
+        WHERE id = %s
+    """, (body["tavi_count"], body["position_id"]))
+
+    cur.execute("SELECT tavi_count FROM lot_positions WHERE id = %s", (body["position_id"],))
+    tavi_ramase = cur.fetchone()[0]
+    if tavi_ramase <= 0:
+        cur.execute("UPDATE lot_positions SET activ = false, data_iesire = NOW(), motiv_iesire = 'transfer' WHERE id = %s", (body["position_id"],))
+
+    # Cream pozitie noua la destinatie
+    cur.execute("""
+        INSERT INTO lot_positions (lot_id, shelf_id, tavi_count, plante_per_tava, created_by)
+        SELECT lot_id, %s, %s, plante_per_tava, %s
+        FROM lot_positions WHERE id = %s
+        RETURNING id
+    """, (body["shelf_id_dest"], body["tavi_count"],
+          body.get("operator", "operator"), body["position_id"]))
+
+    # Log
+    cur.execute("""
+        SELECT lot_id FROM lot_positions WHERE id = %s
+    """, (body["position_id"],))
+    lot_id = cur.fetchone()[0]
+
+    cur.execute("""
+        INSERT INTO lot_history
+        (lot_id, tip_eveniment, descriere, pozitie_sursa, pozitie_destinatie, tavi_afectate, operator, note)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, (lot_id, "transfer", f"Transfer {body['tavi_count']} tavi",
+          str(body["position_id"]), str(body["shelf_id_dest"]),
+          body["tavi_count"], body.get("operator", "operator"), body.get("note")))
+
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.get("/api/hala/pozitii-libere")
+def get_pozitii_libere(tavi_necesare: int = 1):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT modul, nivel, pozitie_cod, shelf_id, capacitate_tavi, tavi_libere
+        FROM hala_status
+        WHERE tavi_libere >= %s
+        ORDER BY modul, nivel
+    """, (tavi_necesare,))
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"modul": r[0], "nivel": r[1], "pozitie_cod": r[2],
+             "shelf_id": r[3], "capacitate_tavi": r[4], "tavi_libere": r[5]} for r in rows]
+
+# =============================================
+# RECOLTARE
+# =============================================
+
+@app.post("/api/loturi/{lot_id}/recoltare")
+def recoltare(lot_id: int, body: dict):
+    db = get_db()
+    cur = db.cursor()
+
+    # Snapshot senzori
+    cur.execute("""
+        SELECT DISTINCT ON (s.id) s.nume, sr.valoare, s.unitate
+        FROM sensors s JOIN sensor_readings sr ON sr.sensor_id = s.id
+        ORDER BY s.id, sr.time DESC
+    """)
+    senzori = cur.fetchall()
+    snapshot = {r[0]: {"valoare": r[1], "unitate": r[2]} for r in senzori}
+
+    cur.execute("""
+        INSERT INTO harvest_records
+        (lot_id, installation_id, operator, tavi_recoltate, plante_bune,
+         plante_degradate, plante_pierderi, greutate_totala_kg,
+         greutate_bune_kg, motiv_pierderi, calitate_generala, note, sensor_snapshot)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
+    """, (lot_id, 1, body.get("operator", "operator"),
+          body.get("tavi_recoltate"), body.get("plante_bune"),
+          body.get("plante_degradate"), body.get("plante_pierderi"),
+          body.get("greutate_totala_kg"), body.get("greutate_bune_kg"),
+          body.get("motiv_pierderi"), body.get("calitate_generala"),
+          body.get("note"), psycopg2.extras.Json(snapshot) if snapshot else None))
+    harvest_id = cur.fetchone()[0]
+
+    # Inchidem toate pozitiile lotului
+    cur.execute("""
+        UPDATE lot_positions SET activ = false, data_iesire = NOW(), motiv_iesire = 'recoltat'
+        WHERE lot_id = %s AND activ = true
+    """, (lot_id,))
+
+    # Marcam lotul ca recoltat
+    cur.execute("""
+        UPDATE production_lots SET status = 'recoltat', data_recoltare = NOW(), updated_at = NOW()
+        WHERE id = %s
+    """, (lot_id,))
+
+    # Log
+    cur.execute("""
+        INSERT INTO lot_history (lot_id, tip_eveniment, descriere, operator, note)
+        VALUES (%s, %s, %s, %s, %s)
+    """, (lot_id, "recoltare",
+          f"Recoltat: {body.get('plante_bune')} bune, {body.get('plante_degradate')} degradate, {body.get('plante_pierderi')} pierderi",
+          body.get("operator", "operator"), body.get("note")))
+
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok", "harvest_id": harvest_id}
+
+@app.get("/api/loturi/{lot_id}/istoric")
+def get_lot_istoric(lot_id: int):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT id, timestamp, tip_eveniment, descriere, faza_veche,
+               faza_noua, pozitie_sursa, pozitie_destinatie,
+               tavi_afectate, operator, note
+        FROM lot_history WHERE lot_id = %s ORDER BY timestamp DESC
+    """, (lot_id,))
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "timestamp": r[1], "tip_eveniment": r[2],
+             "descriere": r[3], "faza_veche": r[4], "faza_noua": r[5],
+             "pozitie_sursa": r[6], "pozitie_destinatie": r[7],
+             "tavi_afectate": r[8], "operator": r[9], "note": r[10]} for r in rows]
+
+# =============================================
+# UPLOAD IMAGINI
+# =============================================
+
+@app.post("/api/imagini/upload")
+async def upload_imagine(
+    file: UploadFile = File(...),
+    lot_id: int = Form(None),
+    shelf_id: int = Form(None),
+    operator: str = Form("operator"),
+    context_note: str = Form(None)
+):
+    try:
+        ext = file.filename.split(".")[-1].lower()
+        if ext not in ["jpg", "jpeg", "png", "webp"]:
+            return {"status": "error", "mesaj": "Format nesuportat. Foloseste JPG, PNG sau WEBP."}
+
+        filename = f"{uuid.uuid4()}.{ext}"
+        filepath = f"images/{filename}"
+
+        with open(filepath, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        filesize_kb = os.path.getsize(filepath) // 1024
+
+        db = get_db()
+        cur = db.cursor()
+
+        # Snapshot senzori
+        cur.execute("""
+            SELECT DISTINCT ON (s.id) s.nume, sr.valoare, s.unitate
+            FROM sensors s JOIN sensor_readings sr ON sr.sensor_id = s.id
+            ORDER BY s.id, sr.time DESC
+        """)
+        senzori = cur.fetchall()
+        snapshot = {r[0]: {"valoare": r[1], "unitate": r[2]} for r in senzori}
+
+        cur.execute("""
+            INSERT INTO plant_images
+            (installation_id, lot_id, shelf_id, filepath, filename,
+             filesize_kb, operator, context_note, sensor_snapshot)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+        """, (1, lot_id, shelf_id, filepath, filename,
+              filesize_kb, operator, context_note,
+              psycopg2.extras.Json(snapshot) if snapshot else None))
+        image_id = cur.fetchone()[0]
+        db.commit()
+        cur.close()
+        db.close()
+
+        return {
+            "status": "ok",
+            "id": image_id,
+            "filename": filename,
+            "filepath": filepath,
+            "filesize_kb": filesize_kb
+        }
+    except Exception as e:
+        return {"status": "error", "mesaj": str(e)}
+
+@app.post("/api/imagini/{image_id}/analizeaza")
+def analizeaza_imagine(image_id: int, body: dict = {}):
+    try:
+        client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
+        db = get_db()
+        cur = db.cursor()
+
+        cur.execute("""
+            SELECT filepath, sensor_snapshot, lot_id FROM plant_images WHERE id = %s
+        """, (image_id,))
+        img = cur.fetchone()
+        if not img:
+            return {"status": "error", "mesaj": "Imaginea nu a fost gasita"}
+
+        with open(img[0], "rb") as f:
+            import base64
+            img_data = base64.standard_b64encode(f.read()).decode("utf-8")
+
+        ext = img[0].split(".")[-1].lower()
+        media_type = "image/jpeg" if ext in ["jpg", "jpeg"] else f"image/{ext}"
+
+        context_senzori = ""
+        if img[1]:
+            context_senzori = ", ".join([f"{k}: {v['valoare']} {v['unitate']}" for k, v in img[1].items()])
+
+        message = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=1000,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_data}},
+                    {"type": "text", "text": f"""Esti un expert in vertical farming si fitosanitar.
+Analizeaza aceasta imagine de planta si identifica:
+1. Simptome vizibile
+2. Diagnostic probabil
+3. Cauze posibile (corelat cu datele de mai jos)
+4. Actiuni recomandate imediat
+
+Date senzori din momentul fotografierii: {context_senzori}
+
+Raspunde in romana, structurat si concis."""}
+                ]
+            }]
+        )
+
+        analiza = message.content[0].text
+
+        cur.execute("""
+            UPDATE plant_images
+            SET ai_analysis = %s, diagnostic = %s, actiune_recomandata = %s
+            WHERE id = %s
+        """, (psycopg2.extras.Json({"analiza_completa": analiza}),
+              analiza[:200], analiza, image_id))
+        db.commit()
+        cur.close()
+        db.close()
+
+        return {"status": "ok", "analiza": analiza}
+    except Exception as e:
+        return {"status": "error", "mesaj": str(e)}
+
+@app.get("/api/imagini")
+def get_imagini(lot_id: int = None, shelf_id: int = None, limit: int = 20):
+    db = get_db()
+    cur = db.cursor()
+    where = ["i.installation_id = 1"]
+    params = []
+    if lot_id:
+        where.append("i.lot_id = %s")
+        params.append(lot_id)
+    if shelf_id:
+        where.append("i.shelf_id = %s")
+        params.append(shelf_id)
+    params.append(limit)
+    cur.execute(f"""
+        SELECT i.id, i.timestamp, i.filename, i.filepath,
+               i.operator, i.context_note, i.diagnostic,
+               i.severitate, i.rezolvat, i.lot_id, i.shelf_id
+        FROM plant_images i
+        WHERE {' AND '.join(where)}
+        ORDER BY i.timestamp DESC LIMIT %s
+    """, params)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "timestamp": r[1], "filename": r[2],
+             "filepath": r[3], "operator": r[4], "context_note": r[5],
+             "diagnostic": r[6], "severitate": r[7], "rezolvat": r[8],
+             "lot_id": r[9], "shelf_id": r[10]} for r in rows]
+
+# =============================================
+# RAPOARTE PRODUCTIE
+# =============================================
+
+@app.get("/api/rapoarte/productie")
+def raport_productie():
+    db = get_db()
+    cur = db.cursor()
+
+    cur.execute("SELECT COUNT(*) as total, SUM(tavi_libere) as libere, SUM(tavi_ocupate) as ocupate FROM hala_status")
+    hala = cur.fetchone()
+
+    cur.execute("""
+        SELECT pl.lot_code, s.nume, gp.nume as faza,
+               pl.total_tavi, pl.tavi_nemapate,
+               pl.data_faza_end_estimat,
+               EXTRACT(DAY FROM pl.data_faza_end_estimat - NOW())::INTEGER as zile_pana_schimbare
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        LEFT JOIN growth_phases gp ON gp.id = pl.faza_curenta_id
+        WHERE pl.status = 'activ'
+        ORDER BY pl.data_faza_end_estimat ASC
+    """)
+    loturi_active = cur.fetchall()
+
+    cur.execute("""
+        SELECT s.nume, COUNT(hr.id) as nr_recolte,
+               SUM(hr.plante_bune) as bune,
+               SUM(hr.plante_pierderi) as pierderi,
+               ROUND(AVG(hr.plante_pierderi::FLOAT / NULLIF(hr.plante_bune + hr.plante_pierderi, 0) * 100)::NUMERIC, 1) as pct_pierderi
+        FROM harvest_records hr
+        JOIN production_lots pl ON pl.id = hr.lot_id
+        JOIN species s ON s.id = pl.species_id
+        GROUP BY s.nume ORDER BY nr_recolte DESC
+    """)
+    statistici_recoltare = cur.fetchall()
+
+    cur.close()
+    db.close()
+
+    return {
+        "hala": {
+            "total_pozitii": hala[0],
+            "tavi_libere": int(hala[1]) if hala[1] else 0,
+            "tavi_ocupate": int(hala[2]) if hala[2] else 0,
+        },
+        "loturi_active": [{"lot_code": r[0], "specie": r[1], "faza": r[2],
+                           "total_tavi": r[3], "tavi_nemapate": r[4],
+                           "data_end_estimat": r[5], "zile_pana_schimbare": r[6]} for r in loturi_active],
+        "statistici_recoltare": [{"specie": r[0], "nr_recolte": r[1],
+                                   "plante_bune": r[2], "plante_pierderi": r[3],
+                                   "pct_pierderi": float(r[4]) if r[4] else 0} for r in statistici_recoltare]
+    }
