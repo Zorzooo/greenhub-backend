@@ -9,6 +9,8 @@ import shutil
 import uuid
 from datetime import datetime, timedelta
 import config
+from pymodbus.client import ModbusTcpClient as ModbusClient
+import config as plc_config
 
 app = FastAPI(title="Greenhub API")
 
@@ -30,6 +32,25 @@ def get_db():
         user=config.DB_USER,
         password=config.DB_PASSWORD
     )
+
+# =============================================
+# MODBUS WRITE — la nivel de modul, nu in functie!
+# =============================================
+
+def scrie_modbus(index: int, valoare):
+    try:
+        client = ModbusClient(host=plc_config.MODBUS_HOST, port=plc_config.MODBUS_PORT)
+        client.connect()
+        client.write_register(
+            address=index,
+            value=int(valoare),
+            device_id=plc_config.MODBUS_DEVICE_ID
+        )
+        client.close()
+        return True
+    except Exception as e:
+        print(f"Eroare Modbus write: {e}")
+        return False
 
 @app.get("/")
 def root():
@@ -119,15 +140,19 @@ def update_iluminat(grup_id: int, body: dict):
     return {"status": "ok"}
 
 @app.get("/api/alerte")
-def get_alerte():
+def get_alerte(limit: int = 50):
     db = get_db()
     cur = db.cursor()
-    cur.execute("SELECT id, time, severitate, categorie, mesaj, rezolvat FROM alerts ORDER BY time DESC LIMIT 50")
+    cur.execute("""
+        SELECT id, time, severitate, categorie, mesaj, rezolvat
+        FROM alerts ORDER BY time DESC LIMIT %s
+    """, (limit,))
     rows = cur.fetchall()
     cur.close()
     db.close()
-    return [{"id": r[0], "time": r[1], "severitate": r[2], "categorie": r[3], "mesaj": r[4], "rezolvat": r[5]} for r in rows]
-
+    return [{"id": r[0], "time": r[1], "severitate": r[2],
+             "categorie": r[3], "mesaj": r[4], "rezolvat": r[5]} for r in rows]
+             
 @app.put("/api/alerte/{alert_id}/rezolva")
 def rezolva_alerta(alert_id: int):
     db = get_db()
@@ -375,6 +400,227 @@ def jurnal_din_chat(body: dict):
     db.close()
     return {"status": "ok", "id": new_id}
 
+    # =============================================
+# RAPOARTE PRODUCTIE
+# =============================================
+
+@app.get("/api/rapoarte/sumar")
+def raport_sumar():
+    db = get_db()
+    cur = db.cursor()
+
+    cur.execute("""
+        SELECT
+            COUNT(*) as total,
+            SUM(CASE WHEN nr_loturi_active > 0 THEN 1 ELSE 0 END) as ocupate,
+            SUM(CASE WHEN nr_loturi_active = 0 THEN 1 ELSE 0 END) as libere
+        FROM hala_status
+    """)
+    hala = cur.fetchone()
+
+    cur.execute("""
+        SELECT pl.id, pl.lot_code, s.nume as specie, gp.nume as faza,
+               pl.total_tavi, pl.note,
+               EXTRACT(DAY FROM NOW() - pl.data_faza_start)::INTEGER as zile_in_faza,
+               gp.durata_zile, pl.data_faza_end_estimat
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        LEFT JOIN growth_phases gp ON gp.id = pl.faza_curenta_id
+        WHERE pl.status = 'activ'
+        ORDER BY pl.data_creare DESC
+    """)
+    loturi = cur.fetchall()
+
+    cur.close()
+    db.close()
+
+    return {
+        "hala": {
+            "total_pozitii": hala[0],
+            "pozitii_ocupate": hala[1],
+            "pozitii_libere": hala[2],
+        },
+        "loturi_active": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2], "faza": r[3],
+            "total_tavi": r[4], "note": r[5],
+            "zile_in_faza": r[6] or 0, "durata_zile": r[7] or 0,
+            "data_end_estimat": r[8]
+        } for r in loturi]
+    }
+
+@app.get("/api/rapoarte/saptamana")
+def raport_saptamana(start: str, end: str):
+    db = get_db()
+    cur = db.cursor()
+
+    cur.execute("""
+        SELECT hr.id, pl.lot_code, s.nume as specie,
+               hr.plante_bune, hr.plante_pierderi,
+               hr.greutate_totala_kg, hr.calitate_generala, hr.data_recoltare
+        FROM harvest_records hr
+        JOIN production_lots pl ON pl.id = hr.lot_id
+        JOIN species s ON s.id = pl.species_id
+        WHERE hr.data_recoltare::date BETWEEN %s AND %s
+        ORDER BY hr.data_recoltare DESC
+    """, (start, end))
+    recolte = cur.fetchall()
+
+    cur.execute("""
+        SELECT pl.id, pl.lot_code, s.nume as specie,
+               pl.total_tavi, pl.data_creare
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        WHERE pl.data_creare::date BETWEEN %s AND %s
+        ORDER BY pl.data_creare DESC
+    """, (start, end))
+    loturi_introduse = cur.fetchall()
+
+    cur.execute("""
+        SELECT
+            COALESCE(SUM(plante_bune), 0) as total_bune,
+            COALESCE(SUM(plante_pierderi), 0) as total_pierderi,
+            COALESCE(SUM(greutate_totala_kg), 0) as total_kg
+        FROM harvest_records
+        WHERE data_recoltare::date BETWEEN %s AND %s
+    """, (start, end))
+    totale = cur.fetchone()
+
+    cur.close()
+    db.close()
+
+    return {
+        "recolte": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2],
+            "plante_bune": r[3], "plante_pierderi": r[4],
+            "greutate_kg": float(r[5]) if r[5] else None,
+            "calitate": r[6], "data_recoltare": r[7]
+        } for r in recolte],
+        "loturi_introduse": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2],
+            "total_tavi": r[3], "data_creare": r[4]
+        } for r in loturi_introduse],
+        "totale": {
+            "plante_bune": totale[0],
+            "plante_pierderi": totale[1],
+            "greutate_kg": float(totale[2]) if totale[2] else None
+        }
+    }
+
+@app.get("/api/rapoarte/luna")
+def raport_luna(luna: int, an: int):
+    db = get_db()
+    cur = db.cursor()
+
+    cur.execute("""
+        SELECT hr.id, pl.lot_code, s.nume as specie,
+               hr.plante_bune, hr.plante_pierderi,
+               hr.greutate_totala_kg, hr.calitate_generala, hr.data_recoltare
+        FROM harvest_records hr
+        JOIN production_lots pl ON pl.id = hr.lot_id
+        JOIN species s ON s.id = pl.species_id
+        WHERE EXTRACT(MONTH FROM hr.data_recoltare) = %s
+        AND EXTRACT(YEAR FROM hr.data_recoltare) = %s
+        ORDER BY hr.data_recoltare DESC
+    """, (luna, an))
+    recolte = cur.fetchall()
+
+    cur.execute("""
+        SELECT pl.id, pl.lot_code, s.nume, pl.total_tavi, pl.data_creare
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        WHERE EXTRACT(MONTH FROM pl.data_creare) = %s
+        AND EXTRACT(YEAR FROM pl.data_creare) = %s
+        ORDER BY pl.data_creare DESC
+    """, (luna, an))
+    loturi_introduse = cur.fetchall()
+
+    cur.execute("""
+        SELECT pl.id, pl.lot_code, s.nume, pl.data_recoltare
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        WHERE EXTRACT(MONTH FROM pl.data_recoltare) = %s
+        AND EXTRACT(YEAR FROM pl.data_recoltare) = %s
+        AND pl.status = 'recoltat'
+        ORDER BY pl.data_recoltare DESC
+    """, (luna, an))
+    loturi_finalizate = cur.fetchall()
+
+    cur.execute("""
+        SELECT
+            COALESCE(SUM(plante_bune), 0),
+            COALESCE(SUM(plante_pierderi), 0),
+            COALESCE(SUM(greutate_totala_kg), 0),
+            CASE WHEN SUM(plante_bune + plante_pierderi) > 0
+                THEN ROUND(SUM(plante_pierderi)::NUMERIC / SUM(plante_bune + plante_pierderi) * 100, 1)
+                ELSE 0 END as rata_pierderi
+        FROM harvest_records
+        WHERE EXTRACT(MONTH FROM data_recoltare) = %s
+        AND EXTRACT(YEAR FROM data_recoltare) = %s
+    """, (luna, an))
+    totale = cur.fetchone()
+
+    cur.close()
+    db.close()
+
+    return {
+        "recolte": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2],
+            "plante_bune": r[3], "plante_pierderi": r[4],
+            "greutate_kg": float(r[5]) if r[5] else None,
+            "calitate": r[6], "data_recoltare": r[7]
+        } for r in recolte],
+        "loturi_introduse": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2],
+            "total_tavi": r[3], "data_creare": r[4]
+        } for r in loturi_introduse],
+        "loturi_finalizate": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2],
+            "data_recoltare": r[3]
+        } for r in loturi_finalizate],
+        "totale": {
+            "plante_bune": totale[0],
+            "plante_pierderi": totale[1],
+            "greutate_kg": float(totale[2]) if totale[2] else None,
+            "rata_pierderi": float(totale[3]) if totale[3] else 0
+        }
+    }
+
+@app.get("/api/rapoarte/loturi-active")
+def raport_loturi_active():
+    db = get_db()
+    cur = db.cursor()
+
+    cur.execute("""
+        SELECT
+            pl.id, pl.lot_code, s.nume as specie,
+            gp.nume as faza, pl.total_tavi, pl.note,
+            EXTRACT(DAY FROM NOW() - pl.data_faza_start)::INTEGER as zile_in_faza,
+            gp.durata_zile, pl.data_faza_end_estimat,
+            COUNT(lp.id) as pozitii_mapate
+        FROM production_lots pl
+        JOIN species s ON s.id = pl.species_id
+        LEFT JOIN growth_phases gp ON gp.id = pl.faza_curenta_id
+        LEFT JOIN lot_positions lp ON lp.lot_id = pl.id AND lp.activ = true
+        WHERE pl.status = 'activ'
+        GROUP BY pl.id, pl.lot_code, s.nume, gp.nume,
+                 pl.total_tavi, pl.note, pl.data_faza_start,
+                 gp.durata_zile, pl.data_faza_end_estimat
+        ORDER BY pl.data_creare DESC
+    """)
+    loturi = cur.fetchall()
+
+    cur.close()
+    db.close()
+
+    return {
+        "loturi": [{
+            "id": r[0], "lot_code": r[1], "specie": r[2],
+            "faza": r[3], "total_tavi": r[4], "note": r[5],
+            "zile_in_faza": r[6] or 0, "durata_zile": r[7] or 0,
+            "data_end_estimat": r[8], "pozitii_mapate": r[9]
+        } for r in loturi]
+    }
+
 # =============================================
 # SPECII SI FAZE CRESTERE
 # =============================================
@@ -410,11 +656,17 @@ def add_specie(body: dict):
     for i, faza in enumerate(body.get("faze", []), 1):
         cur.execute("""
             INSERT INTO growth_phases
-            (species_id, ordine, nume, durata_zile, descriere, plante_per_tava, notificare_cu_zile_inainte)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            (species_id, ordine, nume, durata_zile, descriere, plante_per_tava,
+             notificare_cu_zile_inainte, temp_min, temp_max, umid_min, umid_max,
+             ec_min, ec_max, ph_min, ph_max)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (species_id, i, faza["nume"], faza["durata_zile"],
               faza.get("descriere"), faza.get("plante_per_tava"),
-              faza.get("notificare_cu_zile_inainte", 1)))
+              faza.get("notificare_cu_zile_inainte", 1),
+              faza.get("temp_min"), faza.get("temp_max"),
+              faza.get("umid_min"), faza.get("umid_max"),
+              faza.get("ec_min"), faza.get("ec_max"),
+              faza.get("ph_min"), faza.get("ph_max")))
 
     db.commit()
     cur.close()
@@ -426,7 +678,9 @@ def get_faze(species_id: int):
     db = get_db()
     cur = db.cursor()
     cur.execute("""
-        SELECT id, ordine, nume, durata_zile, descriere, plante_per_tava, notificare_cu_zile_inainte
+        SELECT id, ordine, nume, durata_zile, descriere, plante_per_tava,
+               notificare_cu_zile_inainte, temp_min, temp_max, umid_min, umid_max,
+               ec_min, ec_max, ph_min, ph_max
         FROM growth_phases WHERE species_id = %s ORDER BY ordine
     """, (species_id,))
     rows = cur.fetchall()
@@ -434,7 +688,11 @@ def get_faze(species_id: int):
     db.close()
     return [{"id": r[0], "ordine": r[1], "nume": r[2], "durata_zile": r[3],
              "descriere": r[4], "plante_per_tava": r[5],
-             "notificare_cu_zile_inainte": r[6]} for r in rows]
+             "notificare_cu_zile_inainte": r[6],
+             "temp_min": r[7], "temp_max": r[8],
+             "umid_min": r[9], "umid_max": r[10],
+             "ec_min": r[11], "ec_max": r[12],
+             "ph_min": r[13], "ph_max": r[14]} for r in rows]
 
 # =============================================
 # LOTURI DE PRODUCTIE
@@ -1099,3 +1357,56 @@ def add_resolved_case(body: dict):
     cur.close()
     db.close()
     return {"status": "ok", "id": new_id}
+
+# =============================================
+# PLC — CITIRE SI SCRIERE MODBUS
+# =============================================
+
+@app.post("/api/plc/scrie")
+def plc_scrie(body: dict):
+    cheie = body.get("cheie")
+    valoare = body.get("valoare")
+
+    if cheie not in plc_config.REGISTRE:
+        return {"status": "error", "mesaj": f"Cheia {cheie} nu exista in config"}
+
+    index = plc_config.REGISTRE[cheie]["index"]
+    ok = scrie_modbus(index, valoare)
+    return {"status": "ok" if ok else "error"}
+
+@app.get("/api/plc/citeste")
+def plc_citeste():
+    try:
+        client = ModbusClient(host=plc_config.MODBUS_HOST, port=plc_config.MODBUS_PORT)
+        client.connect()
+        result = client.read_holding_registers(
+            address=0,
+            count=82,
+            device_id=plc_config.MODBUS_DEVICE_ID
+        )
+        client.close()
+
+        if not hasattr(result, 'registers'):
+            return {"status": "error", "mesaj": "Raspuns invalid PLC"}
+
+        valori = {}
+        for nume, info in plc_config.REGISTRE.items():
+            idx = info["index"]
+            if idx >= len(result.registers):
+                continue
+            val_bruta = result.registers[idx]
+            tip = info["tip"]
+            sensor_tip = info.get("sensor_tip", "")
+
+            if tip == "bool":
+                valori[nume] = bool(val_bruta)
+            elif sensor_tip in ["temperatura", "umiditate"]:
+                valori[nume] = round(val_bruta / 10.0, 1)
+            elif tip == "real":
+                valori[nume] = float(val_bruta)
+            else:
+                valori[nume] = int(val_bruta)
+
+        return {"status": "ok", "valori": valori}
+    except Exception as e:
+        return {"status": "error", "mesaj": str(e)}

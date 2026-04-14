@@ -65,6 +65,12 @@ REGISTRE = {
     "M10N3_umiditate":          {"index": 33, "tip": "real", "sensor_tip": "umiditate",   "descriere": "Umiditate M10N3"},
     "ambalare_umiditate":       {"index": 34, "tip": "real", "sensor_tip": "umiditate",   "descriere": "Umiditate ambalare"},
 
+    # Adaugă la sfârșitul secțiunii REGISTRE din config.py
+    "TK1_minim":    {"index": 78, "tip": "bool", "descriere": "Nivel minim TK1"},
+    "TK1_maxim":    {"index": 79, "tip": "bool", "descriere": "Nivel maxim TK1"},
+    "TK1_medium2":  {"index": 80, "tip": "bool", "descriere": "Nivel medium 2 TK1"},
+    "TK1_medium1":  {"index": 81, "tip": "bool", "descriere": "Nivel medium 1 TK1"},
+    
     # ─── CONTROL SCADA / AUTO ───
     "auto_scada":               {"index": 35, "tip": "bool", "descriere": "Mod AUTO SCADA"},
 
