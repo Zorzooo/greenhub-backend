@@ -1,6 +1,13 @@
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from datetime import timedelta
+from fastapi import Request
+import hashlib
 import psycopg2
 import psycopg2.extras
 import anthropic
@@ -32,7 +39,61 @@ def get_db():
         user=config.DB_USER,
         password=config.DB_PASSWORD
     )
+# =============================================
+# AUTH CONFIG
+# =============================================
+SECRET_KEY = "greenhub-ultragreens-secret-2026-vlad"
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_HOURS = 8
 
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+security = HTTPBearer(auto_error=False)
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
+
+def create_token(data: dict) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    if not credentials:
+        raise HTTPException(status_code=401, detail="Neautentificat")
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        username = payload.get("sub")
+        rol = payload.get("rol")
+        user_id = payload.get("user_id")
+        if not username:
+            raise HTTPException(status_code=401, detail="Token invalid")
+        return {"username": username, "rol": rol, "user_id": user_id}
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Token expirat sau invalid")
+
+def require_admin(user = Depends(get_current_user)):
+    if user["rol"] != "super_admin":
+        raise HTTPException(status_code=403, detail="Acces interzis")
+    return user
+
+def require_operator(user = Depends(get_current_user)):
+    if user["rol"] not in ["super_admin", "operator"]:
+        raise HTTPException(status_code=403, detail="Acces interzis — doar operatori")
+    return user
+
+def log_actiune(db, user_id: int, username: str, actiune: str, detalii: str = "", ip: str = ""):
+    cur = db.cursor()
+    cur.execute("""
+        INSERT INTO access_log (user_id, username, actiune, detalii, ip)
+        VALUES (%s, %s, %s, %s, %s)
+    """, (user_id, username, actiune, detalii, ip))
+    db.commit()
+    cur.close()
+        
 # =============================================
 # MODBUS WRITE — la nivel de modul, nu in functie!
 # =============================================
@@ -205,6 +266,161 @@ def ev_close_all():
     cur.close()
     db.close()
     return {"status": "ok"}
+
+# =============================================
+# AUTH ENDPOINTS
+# =============================================
+
+@app.post("/api/auth/login")
+async def login(body: dict, request: Request):
+    username = body.get("username", "").strip()
+    password = body.get("password", "")
+    ip = request.client.host
+
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT id, username, password_hash, rol, nume_complet, activ
+        FROM users WHERE username = %s
+    """, (username,))
+    user = cur.fetchone()
+
+    if not user or not user[5]:
+        cur.execute("""
+            INSERT INTO access_log (username, actiune, detalii, ip)
+            VALUES (%s, %s, %s, %s)
+        """, (username, "login_failed", "Utilizator inexistent sau inactiv", ip))
+        db.commit()
+        cur.close()
+        db.close()
+        raise HTTPException(status_code=401, detail="Username sau parolă greșite")
+
+    if not verify_password(password, user[2]):
+        cur.execute("""
+            INSERT INTO access_log (user_id, username, actiune, detalii, ip)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (user[0], username, "login_failed", "Parolă greșită", ip))
+        db.commit()
+        cur.close()
+        db.close()
+        raise HTTPException(status_code=401, detail="Username sau parolă greșite")
+
+    token = create_token({
+        "sub": user[1],
+        "rol": user[3],
+        "user_id": user[0],
+        "nume": user[4]
+    })
+
+    cur.execute("""
+        UPDATE users SET ultima_conectare = NOW() WHERE id = %s
+    """, (user[0],))
+    cur.execute("""
+        INSERT INTO access_log (user_id, username, actiune, detalii, ip)
+        VALUES (%s, %s, %s, %s, %s)
+    """, (user[0], username, "login", f"Login reușit — rol: {user[3]}", ip))
+    db.commit()
+    cur.close()
+    db.close()
+
+    return {
+        "token": token,
+        "username": user[1],
+        "rol": user[3],
+        "nume": user[4]
+    }
+
+@app.post("/api/auth/logout")
+async def logout(request: Request, user = Depends(get_current_user)):
+    ip = request.client.host
+    db = get_db()
+    log_actiune(db, user["user_id"], user["username"], "logout", "", ip)
+    db.close()
+    return {"status": "ok"}
+
+@app.get("/api/auth/me")
+def get_me(user = Depends(get_current_user)):
+    return user
+
+# =============================================
+# USER MANAGEMENT — doar super_admin
+# =============================================
+
+@app.get("/api/users")
+def get_users(user = Depends(require_admin)):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT id, username, rol, nume_complet, email, activ,
+               creat_la, ultima_conectare
+        FROM users ORDER BY creat_la DESC
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "username": r[1], "rol": r[2], "nume_complet": r[3],
+             "email": r[4], "activ": r[5], "creat_la": r[6],
+             "ultima_conectare": r[7]} for r in rows]
+
+@app.post("/api/users")
+def create_user(body: dict, user = Depends(require_admin)):
+    db = get_db()
+    cur = db.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO users (username, password_hash, rol, nume_complet, email, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
+        """, (body["username"], hash_password(body["password"]),
+              body.get("rol", "operator"), body.get("nume_complet"),
+              body.get("email"), user["username"]))
+        new_id = cur.fetchone()[0]
+        log_actiune(db, user["user_id"], user["username"], "creare_user",
+                   f"Creat user: {body['username']} cu rol: {body.get('rol')}")
+        db.commit()
+        cur.close()
+        db.close()
+        return {"status": "ok", "id": new_id}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Username existent: {str(e)}")
+
+@app.put("/api/users/{user_id}")
+def update_user(user_id: int, body: dict, user = Depends(require_admin)):
+    db = get_db()
+    cur = db.cursor()
+    if body.get("password"):
+        cur.execute("""
+            UPDATE users SET rol = %s, nume_complet = %s, email = %s,
+                           activ = %s, password_hash = %s
+            WHERE id = %s
+        """, (body.get("rol"), body.get("nume_complet"), body.get("email"),
+              body.get("activ", True), hash_password(body["password"]), user_id))
+    else:
+        cur.execute("""
+            UPDATE users SET rol = %s, nume_complet = %s, email = %s, activ = %s
+            WHERE id = %s
+        """, (body.get("rol"), body.get("nume_complet"), body.get("email"),
+              body.get("activ", True), user_id))
+    log_actiune(db, user["user_id"], user["username"], "modificare_user",
+               f"Modificat user ID: {user_id}")
+    db.commit()
+    cur.close()
+    db.close()
+    return {"status": "ok"}
+
+@app.get("/api/access-log")
+def get_access_log(limit: int = 100, user = Depends(require_admin)):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""
+        SELECT id, username, actiune, detalii, ip, time
+        FROM access_log ORDER BY time DESC LIMIT %s
+    """, (limit,))
+    rows = cur.fetchall()
+    cur.close()
+    db.close()
+    return [{"id": r[0], "username": r[1], "actiune": r[2],
+             "detalii": r[3], "ip": r[4], "time": r[5]} for r in rows]
 
 # =============================================
 # CHAT SI JURNAL
